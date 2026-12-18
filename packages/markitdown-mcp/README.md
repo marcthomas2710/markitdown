@@ -131,7 +131,26 @@ Finally:
 
 ## Security Considerations
 
-The server does not support authentication, and runs with the privileges of the user running it. For this reason, when running in SSE or Streamable HTTP mode, the server binds by default to `localhost`. Even still, it is important to recognize that the server can be accessed by any process or users on the same local machine, and that the `convert_to_markdown` tool can be used to read any file that the server's user has access to, or any data from the network. If you require additional security, consider running the server in a sandboxed environment, such as a virtual machine or container, and ensure that the user permissions are properly configured to limit access to sensitive files and network segments. Above all, DO NOT bind the server to other interfaces (non-localhost) unless you understand the security implications of doing so.
+The server runs with the privileges of the user running it. For this reason, when running in SSE or Streamable HTTP mode, the server binds by default to `localhost`.
+
+### Authentication (HTTP and SSE)
+
+The HTTP and SSE transports support bearer-token authentication. Provide a token of at least 16 characters, either through an environment variable or a file (a value on the command line is not accepted, because it would be visible in process listings):
+
+```bash
+export MARKITDOWN_MCP_AUTH_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+markitdown-mcp --http --host 127.0.0.1 --port 3001
+# or
+markitdown-mcp --http --auth-token-file /path/to/token
+```
+
+Clients must then send `Authorization: Bearer <token>` on every request, and requests without a valid token receive `401`. The STDIO transport is not affected, since it is only reachable by the process that launched it.
+
+Authentication is optional while the server is bound to a loopback address. Binding any other interface (for example `--host 0.0.0.0`, as in a container) without a token is refused at startup. To accept that risk anyway, set `MARKITDOWN_MCP_ALLOW_UNAUTHENTICATED=true`. The token is sent in clear text unless you terminate TLS in front of the server, so use a reverse proxy with HTTPS when it crosses a network.
+
+### Other considerations
+
+Without a token, it is important to recognize that the server can be accessed by any process or user on the same local machine, and even with one, any holder of the token has the same reach. In either case, the `convert_to_markdown` tool can be used to read any file that the server's user has access to, or any data from the network. If you require additional security, consider running the server in a sandboxed environment, such as a virtual machine or container, and ensure that the user permissions are properly configured to limit access to sensitive files and network segments. Above all, DO NOT bind the server to other interfaces (non-localhost) unless you understand the security implications of doing so.
 
 By default, `http:` and `https:` fetches made by the tool refuse to connect to loopback, private, link-local (including cloud metadata) and other non-public addresses, including through redirects and DNS names that resolve to them. This does not apply to `file:` URIs. Set `MARKITDOWN_MCP_ALLOW_PRIVATE_NETWORK=true` to allow fetching such addresses, for example to convert a page served on `localhost`. Conversions run in worker threads, so a slow request does not block other clients.
 

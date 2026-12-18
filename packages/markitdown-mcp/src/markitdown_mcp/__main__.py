@@ -1,4 +1,6 @@
 import contextlib
+import hmac
+import ipaddress
 import logging
 import os
 import sys
@@ -86,8 +88,103 @@ def check_private_network_allowed() -> bool:
     )
 
 
+MIN_AUTH_TOKEN_LENGTH = 16
+
+
+def load_auth_token(token_file: str | None = None) -> str | None:
+    """Return the bearer token the HTTP/SSE transports require, if configured.
+
+    The token comes from ``--auth-token-file`` or the MARKITDOWN_MCP_AUTH_TOKEN
+    environment variable (never from a command-line value, which would show up in
+    process listings). Returns None when no token is configured.
+    """
+    if token_file:
+        with open(token_file, encoding="utf-8") as fh:
+            token = fh.read().strip()
+        source = "The auth token file"
+    else:
+        token = os.getenv("MARKITDOWN_MCP_AUTH_TOKEN", "").strip()
+        source = "MARKITDOWN_MCP_AUTH_TOKEN"
+    if not token:
+        if token_file:
+            raise ValueError("The auth token file is empty.")
+        return None
+    if len(token) < MIN_AUTH_TOKEN_LENGTH:
+        raise ValueError(
+            f"{source} must be at least {MIN_AUTH_TOKEN_LENGTH} characters long."
+        )
+    return token
+
+
+def check_unauthenticated_allowed() -> bool:
+    """Set MARKITDOWN_MCP_ALLOW_UNAUTHENTICATED=true to bind a non-loopback
+    interface without a bearer token."""
+    return os.getenv("MARKITDOWN_MCP_ALLOW_UNAUTHENTICATED", "false").strip().lower() in (
+        "true",
+        "1",
+        "yes",
+    )
+
+
+def is_loopback_host(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return False
+
+
+class BearerAuthMiddleware:
+    """Pure ASGI middleware (safe for streaming/SSE responses) that rejects any
+    HTTP request lacking ``Authorization: Bearer <token>``."""
+
+    def __init__(self, app, token: str) -> None:
+        self.app = app
+        self._token = token.encode("utf-8")
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] == "lifespan":
+            await self.app(scope, receive, send)
+            return
+
+        if scope["type"] == "http" and self._authorized(scope):
+            await self.app(scope, receive, send)
+            return
+
+        if scope["type"] == "http":
+            body = b'{"error":"unauthorized"}'
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 401,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"content-length", str(len(body)).encode()),
+                        (b"www-authenticate", b"Bearer"),
+                    ],
+                }
+            )
+            await send({"type": "http.response.body", "body": body})
+        elif scope["type"] == "websocket":
+            await send({"type": "websocket.close", "code": 1008})
+
+    def _authorized(self, scope) -> bool:
+        for name, value in scope.get("headers", []):
+            if name == b"authorization":
+                scheme, _, credential = value.partition(b" ")
+                if scheme.lower() != b"bearer":
+                    return False
+                return hmac.compare_digest(credential.strip(), self._token)
+        return False
+
+
 def create_starlette_app(
-    mcp_server: MCPServer, *, host: str = "127.0.0.1", debug: bool = False
+    mcp_server: MCPServer,
+    *,
+    host: str = "127.0.0.1",
+    debug: bool = False,
+    auth_token: str | None = None,
 ) -> Starlette:
     sse_app = mcp_server.sse_app(host=host)
     http_app = mcp_server.streamable_http_app(
@@ -103,11 +200,14 @@ def create_starlette_app(
             async with http_app.router.lifespan_context(app):
                 yield
 
-    return Starlette(
+    app = Starlette(
         debug=debug,
         routes=[*sse_app.routes, *http_app.routes],
         lifespan=lifespan,
     )
+    if auth_token:
+        app.add_middleware(BearerAuthMiddleware, token=auth_token)
+    return app
 
 
 # Main entry point
@@ -132,6 +232,12 @@ def main():
     parser.add_argument(
         "--port", type=int, default=None, help="Port to listen on (default: 3001)"
     )
+    parser.add_argument(
+        "--auth-token-file",
+        default=None,
+        help="Read a bearer token from this file; HTTP/SSE clients must then send "
+        "'Authorization: Bearer <token>'. Alternatively set MARKITDOWN_MCP_AUTH_TOKEN.",
+    )
     args = parser.parse_args()
 
     use_http = args.http or args.sse
@@ -142,21 +248,37 @@ def main():
         )
         sys.exit(1)
 
+    if args.auth_token_file and not use_http:
+        parser.error(
+            "--auth-token-file is only valid when using streamable HTTP or SSE transport (see: --http)."
+        )
+
     if use_http:
         host = args.host if args.host else "127.0.0.1"
-        if args.host and args.host not in ("127.0.0.1", "localhost"):
+        try:
+            auth_token = load_auth_token(args.auth_token_file)
+        except (OSError, ValueError) as exc:
+            parser.error(f"Invalid auth token configuration: {exc}")
+
+        if not is_loopback_host(host) and not auth_token:
+            if not check_unauthenticated_allowed():
+                parser.error(
+                    f"Refusing to bind non-localhost interface ({host}) without "
+                    "authentication. Set MARKITDOWN_MCP_AUTH_TOKEN or pass "
+                    "--auth-token-file, or set MARKITDOWN_MCP_ALLOW_UNAUTHENTICATED=true "
+                    "to accept the risk."
+                )
             print(
                 "\n"
                 "WARNING: The server is being bound to a non-localhost interface "
-                f"({host}).\n"
-                "This exposes the server to other machines on the network or Internet.\n"
-                "The server has NO authentication and runs with your user's privileges.\n"
+                f"({host}) WITHOUT authentication.\n"
                 "Any process or user that can reach this interface can read files and\n"
-                "fetch network resources accessible to this user.\n"
-                "Only proceed if you understand the security implications.\n",
+                "fetch network resources accessible to this user.\n",
                 file=sys.stderr,
             )
-        starlette_app = create_starlette_app(mcp, host=host, debug=True)
+        starlette_app = create_starlette_app(
+            mcp, host=host, debug=True, auth_token=auth_token
+        )
         uvicorn.run(
             starlette_app,
             host=host,
