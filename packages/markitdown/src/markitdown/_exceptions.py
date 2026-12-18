@@ -28,6 +28,12 @@ class ArchiveLimitExceeded(ResourceLimitExceeded):
     pass
 
 
+class BlockedAddressError(MarkItDownException, ValueError):
+    """A request was refused because it targets a non-public network address."""
+
+    pass
+
+
 class MissingDependencyException(MarkItDownException):
     """
     Converters shipped with MarkItDown may depend on optional

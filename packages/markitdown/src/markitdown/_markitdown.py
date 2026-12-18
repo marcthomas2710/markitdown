@@ -22,6 +22,7 @@ from ._stream_info import StreamInfo
 from ._archive import ArchiveLimits, archive_context
 from ._pdf_limits import PdfLimits, PdfInputGuard, pdf_context
 from ._uri_utils import iter_data_uri, file_uri_to_path
+from ._network_guard import PublicAddressAdapter, find_blocked_address_error
 
 from .converters import (
     PlainTextConverter,
@@ -49,6 +50,7 @@ from .converters import (
 from ._base_converter import DocumentConverter, DocumentConverterResult
 
 from ._exceptions import (
+    BlockedAddressError,
     ResourceLimitExceeded,
     FileConversionException,
     UnsupportedFormatException,
@@ -162,6 +164,7 @@ class MarkItDown:
         pdf_limits: Optional[PdfLimits] = None,
         request_timeout: Union[None, float, Tuple[float, float]] = DEFAULT_REQUEST_TIMEOUT,
         max_download_bytes: Optional[int] = DEFAULT_MAX_DOWNLOAD_BYTES,
+        block_private_addresses: bool = False,
         **kwargs,
     ):
         """
@@ -173,6 +176,14 @@ class MarkItDown:
             - max_download_bytes: largest HTTP(S) response body, in bytes, that
               convert_uri()/convert_response() will buffer. Exceeding it raises
               ResourceLimitExceeded. None disables the limit. Default: 256 MiB.
+            - block_private_addresses: when True, HTTP(S) fetches refuse to
+              connect to loopback, private, link-local, cloud-metadata and
+              other non-public addresses, including via redirects and DNS
+              names, and raise BlockedAddressError. Use this whenever the URI
+              may come from an untrusted party. Default: False. The guard is
+              installed on the session in use (also a caller-supplied
+              requests_session) and checks the proxy's address, not the
+              destination's, when a proxy is configured.
         """
         self._builtins_enabled = False
         self._plugins_enabled = False
@@ -205,6 +216,10 @@ class MarkItDown:
             )
         else:
             self._requests_session = requests_session
+
+        if block_private_addresses:
+            for scheme in ("http://", "https://"):
+                self._requests_session.mount(scheme, PublicAddressAdapter())
 
         self._magika = magika.Magika()
 
@@ -580,9 +595,15 @@ class MarkItDown:
                 )
         # HTTP/HTTPS URIs
         elif scheme in ("http", "https"):
-            response = self._requests_session.get(
-                uri, stream=True, timeout=self._request_timeout
-            )
+            try:
+                response = self._requests_session.get(
+                    uri, stream=True, timeout=self._request_timeout
+                )
+            except requests.exceptions.ConnectionError as exc:
+                blocked = find_blocked_address_error(exc)
+                if blocked is not None:
+                    raise BlockedAddressError(str(blocked)) from None
+                raise
             try:
                 response.raise_for_status()
                 return self.convert_response(

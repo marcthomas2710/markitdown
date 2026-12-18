@@ -7,11 +7,13 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from starlette.applications import Starlette
 from markitdown import (
+    BlockedAddressError,
     MarkItDown,
     FileConversionException,
     ResourceLimitExceeded,
     UnsupportedFormatException,
 )
+import anyio.to_thread
 import requests
 import uvicorn
 
@@ -24,13 +26,24 @@ mcp = MCPServer("markitdown")
 @mcp.tool()
 async def convert_to_markdown(uri: str) -> str:
     """Convert a resource described by an http:, https:, file: or data: URI to markdown"""
-    converter = MarkItDown(enable_plugins=check_plugins_enabled())
+    # Fetching URLs for a (possibly remote or model-driven) caller: refuse
+    # loopback/private/link-local/metadata addresses unless explicitly allowed.
+    converter = MarkItDown(
+        enable_plugins=check_plugins_enabled(),
+        block_private_addresses=not check_private_network_allowed(),
+    )
     try:
-        return converter.convert_uri(uri).markdown
+        # Conversion is blocking (network, parsing); keep it off the event loop
+        # so one slow request cannot stall every other client.
+        result = await anyio.to_thread.run_sync(converter.convert_uri, uri)
+        return result.markdown
 
     # SDK 2.x only exposes ToolError messages.
     except UnsupportedFormatException as exc:
         raise ToolError(str(exc)) from exc
+    except BlockedAddressError as exc:
+        # Fixed message: do not reveal what an internal name resolves to.
+        raise ToolError("Access to non-public network addresses is blocked.") from exc
     except ResourceLimitExceeded as exc:
         # Fixed, caller-safe messages (e.g. "Download size limit exceeded").
         raise ToolError(str(exc)) from exc
@@ -57,6 +70,16 @@ async def convert_to_markdown(uri: str) -> str:
 
 def check_plugins_enabled() -> bool:
     return os.getenv("MARKITDOWN_ENABLE_PLUGINS", "false").strip().lower() in (
+        "true",
+        "1",
+        "yes",
+    )
+
+
+def check_private_network_allowed() -> bool:
+    """Set MARKITDOWN_MCP_ALLOW_PRIVATE_NETWORK=true to allow http(s) fetches of
+    loopback, private and link-local addresses (blocked by default)."""
+    return os.getenv("MARKITDOWN_MCP_ALLOW_PRIVATE_NETWORK", "false").strip().lower() in (
         "true",
         "1",
         "yes",

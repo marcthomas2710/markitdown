@@ -230,3 +230,64 @@ def test_wrapped_converter_crash_remains_private_over_http(monkeypatch, error_ty
     assert private_detail not in response.text
     assert error_type.__name__ not in response.text
     assert "CrashingConverter" not in response.text
+
+
+def test_private_network_urls_are_blocked_without_leaking_detail(monkeypatch):
+    monkeypatch.delenv("MARKITDOWN_MCP_ALLOW_PRIVATE_NETWORK", raising=False)
+
+    with pytest.raises(ToolError) as raised:
+        call_convert("http://127.0.0.1:9/secret")
+
+    assert "Access to non-public network addresses is blocked." in str(raised.value)
+    assert "127.0.0.1" not in str(raised.value)
+
+
+def test_private_network_can_be_allowed_explicitly(monkeypatch):
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.end_headers()
+            self.wfile.write(b"local page")
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setenv("MARKITDOWN_MCP_ALLOW_PRIVATE_NETWORK", "true")
+        result = call_convert(f"http://127.0.0.1:{httpd.server_port}/a.txt")
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    assert "local page" in str(result)
+
+
+def test_slow_conversion_does_not_block_other_requests(monkeypatch):
+    import time
+
+    class Converter:
+        def convert_uri(self, uri):
+            if "slow" in uri:
+                time.sleep(1.5)
+            return Mock(markdown=uri)
+
+    monkeypatch.setattr(server, "MarkItDown", Mock(return_value=Converter()))
+
+    async def scenario():
+        finished = []
+
+        async def call(uri):
+            await server.mcp.call_tool("convert_to_markdown", {"uri": uri})
+            finished.append(uri)
+
+        await asyncio.gather(call("data:,slow"), call("data:,fast"))
+        return finished
+
+    # The fast request must finish first, not queue behind the slow one.
+    assert asyncio.run(scenario()) == ["data:,fast", "data:,slow"]

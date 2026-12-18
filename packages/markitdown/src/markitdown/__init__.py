@@ -15,6 +15,7 @@ from ._pdf_limits import PdfLimits
 from ._exceptions import (
     ResourceLimitExceeded,
     ArchiveLimitExceeded,
+    BlockedAddressError,
     MarkItDownException,
     MissingDependencyException,
     FailedConversionAttempt,
@@ -29,6 +30,7 @@ __all__ = [
     "DocumentConverterResult",
     "MarkItDownException",
     "ResourceLimitExceeded",
+    "BlockedAddressError",
     "ArchiveLimits",
     "PdfLimits",
     "ArchiveLimitExceeded",
