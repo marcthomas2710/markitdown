@@ -89,6 +89,17 @@ You can also pipe content:
 cat path-to-file.pdf | markitdown
 ```
 
+### Desktop Window (GUI)
+
+For a point-and-click alternative to the command line, start the desktop window:
+
+```bash
+pip install "markitdown[all,gui]"
+markitdown-gui          # or: python -m markitdown.gui
+```
+
+Add files or folders (with the buttons or by dragging them into the window), or paste a web address; choose an output folder; press **Run**. Every input becomes a `.md` file in the output folder (folder structure is kept, and existing files are not overwritten unless you ask). All the command-line options, plus the Python API's limits and hints, are in the **Settings** tabs: format hints, Azure Document Intelligence / Content Understanding, network and size limits, ExifTool, Word style map and AI image descriptions. Settings are remembered between runs (API keys are never saved). Drag and drop needs the small `tkinterdnd2` package (the `gui` extra); without it the **Add** buttons still work. The window uses Tk, which ships with the standard Python installer for Windows and macOS.
+
 ### Optional Dependencies
 MarkItDown has optional dependencies for activating various file formats. Earlier in this document, we installed all optional dependencies with the `[all]` option. However, you can also install them individually for more control. For example:
 

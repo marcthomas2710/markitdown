@@ -60,6 +60,8 @@ pdf = ["pdfminer.six>=20251230", "pdfplumber>=0.11.9"]
 outlook = ["olefile"]
 audio-transcription = ["pydub", "SpeechRecognition>=3.10.4"]
 youtube-transcription = ["youtube-transcript-api~=1.2.3"]
+# Drag-and-drop in the desktop window (markitdown-gui); the window itself needs only Tk.
+gui = ["tkinterdnd2"]
 az-doc-intel = ["azure-ai-documentintelligence", "azure-identity"]
 # >=1.2.0b3 required for to_llm_input() to emit mimeType in YAML front matter
 az-content-understanding = ["azure-ai-contentunderstanding>=1.2.0b3", "azure-identity"]
@@ -74,6 +76,9 @@ path = "src/markitdown/__about__.py"
 
 [project.scripts]
 markitdown = "markitdown.__main__:main"
+
+[project.gui-scripts]
+markitdown-gui = "markitdown.gui:main"
 
 [tool.hatch.envs.default]
 features = ["all"]
