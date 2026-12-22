@@ -61,3 +61,15 @@ def test_run_converts_into_the_output_folder(app, tmp_path):
         time.sleep(0.02)
     assert (tmp_path / "out" / "note.md").read_text(encoding="utf-8").strip() == "from the window"
     assert "1 converted" in app.status_var.get()
+
+
+def test_provider_dropdown_follows_the_setting(app):
+    from markitdown._gui_core import GuiSettings, LLM_PROVIDERS
+
+    app._apply_settings(GuiSettings(llm_provider="lmstudio", llm_model="llava"))
+    assert app._provider_box.get() == LLM_PROVIDERS["lmstudio"][0]
+    assert "1234" in app._provider_hint.cget("text")
+    app._provider_box.set(LLM_PROVIDERS["ollama"][0])
+    app._on_provider_picked()
+    assert app._collect_settings().llm_provider == "ollama"
+    app._apply_settings(GuiSettings())

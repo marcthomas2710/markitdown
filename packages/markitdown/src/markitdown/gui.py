@@ -19,10 +19,12 @@ from .__about__ import __version__
 from ._gui_core import (
     DOCINTEL_FEATURES,
     DOCINTEL_PAID_FEATURES,
+    LLM_PROVIDERS,
     BatchResult,
     GuiSettings,
     SettingsError,
     is_url,
+    list_llm_models,
     load_settings,
     run_batch,
     save_settings,
@@ -297,11 +299,33 @@ class MarkItDownApp(_BaseTk):  # type: ignore[misc, valid-type]
         if not _HAS_OPENAI:
             self._llm_chk.state(["disabled"])
             ttk.Label(adv, text="Needs: pip install openai", foreground="#a00").grid(row=3, column=3, sticky="w")
+        # Provider: the variable holds the key, the combobox shows the label.
+        self._provider_labels = {key: v[0] for key, v in LLM_PROVIDERS.items()}
+        ttk.Label(adv, text="Provider").grid(row=4, column=0, sticky="w", pady=3)
+        self._provider_box = ttk.Combobox(
+            adv, state="readonly", width=30, values=list(self._provider_labels.values())
+        )
+        self._provider_box.grid(row=4, column=1, sticky="w", pady=3)
+        self._provider_box.bind("<<ComboboxSelected>>", self._on_provider_picked)
+        self._provider_hint = ttk.Label(adv, foreground="#666")
+        self._provider_hint.grid(row=4, column=3, sticky="w", padx=(8, 0))
+        self._var("llm_provider", tk.StringVar).trace_add("write", lambda *_: self._sync_provider())
+
+        ttk.Label(adv, text="Model").grid(row=5, column=0, sticky="w", pady=3)
+        self._model_box = ttk.Combobox(adv, textvariable=self._var("llm_model", tk.StringVar), width=34)
+        self._model_box.grid(row=5, column=1, sticky="ew", pady=3)
+        self._refresh_btn = ttk.Button(adv, text="Refresh list", command=self._refresh_models)
+        self._refresh_btn.grid(row=5, column=2, padx=(6, 0))
+        self._model_hint = ttk.Label(adv, text="vision model, e.g. gpt-4o, qwen2.5vl, llava", foreground="#666")
+        self._model_hint.grid(row=5, column=3, sticky="w", padx=(8, 0))
+
         self._llm_widgets = [
-            self._entry(adv, 4, "Model", "llm_model", hint="e.g. gpt-4o"),
-            self._entry(adv, 5, "Base URL", "llm_base_url", hint="blank = OpenAI"),
-            self._entry(adv, 6, "API key", "llm_api_key", show="•", hint="not saved; blank = OPENAI_API_KEY"),
-            self._entry(adv, 7, "Prompt", "llm_prompt", hint="blank = default"),
+            self._provider_box,
+            self._model_box,
+            self._refresh_btn,
+            self._entry(adv, 6, "Base URL", "llm_base_url", hint="blank = the provider's default"),
+            self._entry(adv, 7, "API key", "llm_api_key", show="•", hint="not saved; local servers need none"),
+            self._entry(adv, 8, "Prompt", "llm_prompt", hint="blank = default"),
         ]
 
     def _build_run(self, outer: ttk.Frame) -> None:
@@ -416,6 +440,40 @@ class MarkItDownApp(_BaseTk):  # type: ignore[misc, valid-type]
                 except tk.TclError:
                     pass
 
+    def _sync_provider(self) -> None:
+        key = self._vars["llm_provider"].get()  # type: ignore[attr-defined]
+        if key not in LLM_PROVIDERS:
+            key = "openai"
+        self._provider_box.set(self._provider_labels[key])
+        default_url = LLM_PROVIDERS[key][1]
+        if default_url:
+            hint = f"default address: {default_url}"
+        elif key == "openai":
+            hint = "uses your OpenAI account (needs an API key)"
+        else:
+            hint = "enter the server address below"
+        self._provider_hint.configure(text=hint)
+
+    def _on_provider_picked(self, _event: Any = None) -> None:
+        chosen = self._provider_box.get()
+        for key, label in self._provider_labels.items():
+            if label == chosen:
+                self._vars["llm_provider"].set(key)  # type: ignore[attr-defined]
+        self._model_box.configure(values=[])
+
+    def _refresh_models(self) -> None:
+        settings = self._collect_settings()
+        self._refresh_btn.state(["disabled"])
+        self._model_hint.configure(text="Asking the server…", foreground="#666")
+
+        def ask() -> None:
+            try:
+                self._events.put(("models", list_llm_models(settings)))
+            except SettingsError as exc:
+                self._events.put(("models_error", str(exc)))
+
+        threading.Thread(target=ask, daemon=True).start()
+
     def _update_llm_state(self) -> None:
         on = bool(self._vars["llm_enabled"].get()) and _HAS_OPENAI  # type: ignore[attr-defined]
         for w in self._llm_widgets:
@@ -491,6 +549,17 @@ class MarkItDownApp(_BaseTk):  # type: ignore[misc, valid-type]
                         f"{result.skipped} skipped, {result.failed} failed."
                     )
                     self._set_running(False)
+                elif kind == "models":
+                    self._refresh_btn.state(["!disabled"])
+                    models = event[1]
+                    self._model_box.configure(values=models)
+                    self._model_hint.configure(
+                        text=f"{len(models)} models found" if models else "The server has no models loaded.",
+                        foreground="#060" if models else "#a00",
+                    )
+                elif kind == "models_error":
+                    self._refresh_btn.state(["!disabled"])
+                    self._model_hint.configure(text=event[1], foreground="#a00")
                 elif kind == "error":
                     self.status_var.set("Could not start.")
                     self._log(f"ERROR    {event[1]}")

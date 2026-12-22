@@ -193,3 +193,95 @@ def test_a_failing_file_does_not_stop_the_batch(tmp_path):
     result = run_batch(GuiSettings(), [str(tmp_path / "missing.pdf"), str(tmp_path / "ok.txt")], str(tmp_path / "out"))
     assert result.converted == 1 and result.failed == 1
     assert (tmp_path / "out" / "ok.md").exists()
+
+
+# ---------------------------------------------------------- AI providers
+import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+from markitdown._gui_core import LLM_PROVIDERS, list_llm_models, resolve_llm_endpoint
+
+
+class _FakeModelServer:
+    """Stands in for Ollama / LM Studio: answers GET /v1/models."""
+
+    def __init__(self, status=200, body=None):
+        outer = self
+        self.auth_headers = []
+        payload = body if body is not None else {"data": [{"id": "qwen2.5vl:7b"}, {"id": "llava:7b"}, {"id": "llava:7b"}]}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                outer.auth_headers.append(self.headers.get("Authorization"))
+                data = json.dumps(payload).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        self.httpd = HTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.httpd.server_port}/v1"
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+def test_provider_presets_point_at_the_usual_local_ports():
+    assert LLM_PROVIDERS["ollama"][1] == "http://localhost:11434/v1"
+    assert LLM_PROVIDERS["lmstudio"][1] == "http://localhost:1234/v1"
+    assert resolve_llm_endpoint(GuiSettings(llm_provider="ollama")) == ("http://localhost:11434/v1", "ollama")
+    assert resolve_llm_endpoint(GuiSettings(llm_provider="lmstudio"))[0] == "http://localhost:1234/v1"
+    # Cloud: nothing is invented, the OpenAI client reads OPENAI_API_KEY itself.
+    assert resolve_llm_endpoint(GuiSettings(llm_provider="openai")) == ("", "")
+
+
+def test_overrides_beat_the_preset():
+    s = GuiSettings(llm_provider="ollama", llm_base_url=" http://gpu-box:11434/v1 ", llm_api_key=" k ")
+    assert resolve_llm_endpoint(s) == ("http://gpu-box:11434/v1", "k")
+
+
+def test_unknown_provider_in_settings_file_falls_back():
+    assert GuiSettings.from_dict({"llm_provider": "nonsense"}).llm_provider == "openai"
+    assert GuiSettings.from_dict({"llm_provider": "ollama"}).llm_provider == "ollama"
+
+
+def test_local_provider_builds_a_client_without_any_key():
+    pytest.importorskip("openai")
+    s = GuiSettings(llm_enabled=True, llm_provider="ollama", llm_model="llava:7b")
+    kwargs = build_markitdown_kwargs(s)
+    assert str(kwargs["llm_client"].base_url).startswith("http://localhost:11434/v1")
+    assert kwargs["llm_model"] == "llava:7b"
+
+
+def test_list_models_reads_the_servers_answer():
+    server = _FakeModelServer()
+    try:
+        s = GuiSettings(llm_provider="custom", llm_base_url=server.url)
+        assert list_llm_models(s) == ["llava:7b", "qwen2.5vl:7b"]  # sorted, de-duplicated
+        local = GuiSettings(llm_provider="lmstudio", llm_base_url=server.url)
+        list_llm_models(local)
+        assert server.auth_headers[-1] == "Bearer lm-studio"
+    finally:
+        server.close()
+
+
+def test_list_models_friendly_errors():
+    with pytest.raises(SettingsError, match="Is it running"):
+        list_llm_models(GuiSettings(llm_provider="ollama", llm_base_url="http://127.0.0.1:9/v1"), timeout=2)
+    denied = _FakeModelServer(status=401, body={})
+    try:
+        with pytest.raises(SettingsError, match="API key"):
+            list_llm_models(GuiSettings(llm_provider="custom", llm_base_url=denied.url))
+    finally:
+        denied.close()
+    junk = _FakeModelServer(body={"data": "oops"})
+    try:
+        assert list_llm_models(GuiSettings(llm_provider="custom", llm_base_url=junk.url)) == []
+    finally:
+        junk.close()

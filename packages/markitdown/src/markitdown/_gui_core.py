@@ -41,6 +41,15 @@ DOCINTEL_PAID_FEATURES = {"formulas", "ocrHighResolution", "styleFont"}
 _MB = 1024 * 1024
 _URL_RE = re.compile(r"^(https?|file|data):", re.IGNORECASE)
 
+# Where AI image descriptions are sent. Every entry speaks the OpenAI chat API.
+# key -> (label, default base URL, placeholder API key for servers that ignore it)
+LLM_PROVIDERS: Dict[str, Tuple[str, str, str]] = {
+    "openai": ("OpenAI (cloud)", "", ""),
+    "ollama": ("Ollama (local GPU)", "http://localhost:11434/v1", "ollama"),
+    "lmstudio": ("LM Studio (local GPU)", "http://localhost:1234/v1", "lm-studio"),
+    "custom": ("Other OpenAI-compatible", "", ""),
+}
+
 SETTINGS_PATH = Path.home() / ".markitdown_gui.json"
 # Never written to the settings file.
 SECRET_FIELDS = {"llm_api_key"}
@@ -105,6 +114,7 @@ class GuiSettings:
     exiftool_path: str = ""
     style_map: str = ""
     llm_enabled: bool = False
+    llm_provider: str = "openai"
     llm_model: str = ""
     llm_prompt: str = ""
     llm_base_url: str = ""
@@ -135,6 +145,8 @@ class GuiSettings:
                 setattr(base, f.name, [str(v) for v in value])
         if base.engine not in ("none", "docintel", "cu"):
             base.engine = "none"
+        if base.llm_provider not in LLM_PROVIDERS:
+            base.llm_provider = "openai"
         return base
 
 
@@ -299,11 +311,12 @@ def build_markitdown_kwargs(settings: GuiSettings) -> Dict[str, Any]:
             raise SettingsError(
                 "Image descriptions need the 'openai' package (pip install openai)."
             ) from None
+        base_url, api_key = resolve_llm_endpoint(settings)
         client_args: Dict[str, Any] = {}
-        if settings.llm_api_key.strip():
-            client_args["api_key"] = settings.llm_api_key.strip()
-        if settings.llm_base_url.strip():
-            client_args["base_url"] = settings.llm_base_url.strip()
+        if api_key:
+            client_args["api_key"] = api_key
+        if base_url:
+            client_args["base_url"] = base_url
         try:
             kwargs["llm_client"] = OpenAI(**client_args)
         except Exception as exc:  # e.g. no API key anywhere
@@ -313,6 +326,45 @@ def build_markitdown_kwargs(settings: GuiSettings) -> Dict[str, Any]:
             kwargs["llm_prompt"] = settings.llm_prompt
 
     return kwargs
+
+
+def resolve_llm_endpoint(settings: GuiSettings) -> Tuple[str, str]:
+    """Base URL and API key for the chosen provider. Local servers ignore the key
+    but the OpenAI client insists on one, so they get a placeholder."""
+    _, default_url, placeholder_key = LLM_PROVIDERS.get(
+        settings.llm_provider, LLM_PROVIDERS["openai"]
+    )
+    base_url = settings.llm_base_url.strip() or default_url
+    api_key = settings.llm_api_key.strip() or placeholder_key
+    return base_url, api_key
+
+
+def list_llm_models(settings: GuiSettings, timeout: float = 5.0) -> List[str]:
+    """Ask the running server which models it offers (GET {base_url}/models).
+
+    Raises SettingsError with a friendly message when it cannot be reached."""
+    import requests
+
+    base_url, api_key = resolve_llm_endpoint(settings)
+    if not base_url:
+        base_url = "https://api.openai.com/v1"
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    try:
+        response = requests.get(base_url.rstrip("/") + "/models", headers=headers, timeout=timeout)
+        response.raise_for_status()
+        entries = response.json().get("data", [])
+    except requests.exceptions.ConnectionError:
+        name = LLM_PROVIDERS.get(settings.llm_provider, ("the server",))[0]
+        raise SettingsError(f"Cannot reach {name} at {base_url}. Is it running?") from None
+    except requests.exceptions.Timeout:
+        raise SettingsError(f"{base_url} did not answer in {timeout:.0f} s.") from None
+    except requests.exceptions.HTTPError as exc:
+        code = exc.response.status_code if exc.response is not None else "?"
+        hint = " Check the API key." if code in (401, 403) else ""
+        raise SettingsError(f"The server answered HTTP {code}.{hint}") from None
+    except (ValueError, AttributeError, requests.exceptions.RequestException):
+        raise SettingsError("The server's answer was not a model list.") from None
+    return sorted({str(e["id"]) for e in entries if isinstance(e, dict) and "id" in e})
 
 
 def build_convert_kwargs(settings: GuiSettings) -> Dict[str, Any]:
